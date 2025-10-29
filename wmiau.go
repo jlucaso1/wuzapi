@@ -61,11 +61,15 @@ func sendToGlobalWebHook(jsonData []byte, token string, userID string) {
 			"userID":       userID,
 			"instanceName": instance_name,
 		}
-		callHook(*globalWebhook, globalData, userID)
+		callHookWithHmac(*globalWebhook, globalData, userID, globalHMACKeyEncrypted)
 	}
 }
 
 func sendToUserWebHook(webhookurl string, path string, jsonData []byte, userID string, token string) {
+	sendToUserWebHookWithHmac(webhookurl, path, jsonData, userID, token, nil)
+}
+
+func sendToUserWebHookWithHmac(webhookurl string, path string, jsonData []byte, userID string, token string, encryptedHmacKey []byte) {
 
 	instance_name := ""
 	userinfo, found := userinfocache.Get(token)
@@ -82,13 +86,14 @@ func sendToUserWebHook(webhookurl string, path string, jsonData []byte, userID s
 
 	if webhookurl != "" {
 		log.Info().Str("url", webhookurl).Msg("Calling user webhook")
+
 		if path == "" {
-			go callHook(webhookurl, data, userID)
+			go callHookWithHmac(webhookurl, data, userID, encryptedHmacKey)
 		} else {
 			// Create a channel to capture the error from the goroutine
 			errChan := make(chan error, 1)
 			go func() {
-				err := callHookFile(webhookurl, data, userID, path)
+				err := callHookFileWithHmac(webhookurl, data, userID, path, encryptedHmacKey)
 				errChan <- err
 			}()
 
@@ -182,8 +187,20 @@ func sendEventWithWebHook(mycli *MyClient, postmap map[string]interface{}, path 
 		return
 	}
 
-	// Call user webhook if configured
-	sendToUserWebHook(webhookurl, path, jsonData, mycli.userID, mycli.token)
+	// Get HMAC key for this user
+	var encryptedHmacKey []byte
+	if userinfo, found := userinfocache.Get(mycli.token); found {
+		encryptedB64 := userinfo.(Values).Get("HmacKeyEncrypted")
+		if encryptedB64 != "" {
+			var err error
+			encryptedHmacKey, err = base64.StdEncoding.DecodeString(encryptedB64)
+			if err != nil {
+				log.Error().Err(err).Msg("Failed to decode HMAC key from cache")
+			}
+		}
+	}
+
+	sendToUserWebHookWithHmac(webhookurl, path, jsonData, mycli.userID, mycli.token, encryptedHmacKey)
 
 	// Get global webhook if configured
 	go sendToGlobalWebHook(jsonData, mycli.token, mycli.userID)
@@ -205,8 +222,7 @@ func checkIfSubscribedToEvent(subscribedEvents []string, eventType string, userI
 
 // Connects to Whatsapp Websocket on server startup if last state was connected
 func (s *server) connectOnStartup() {
-	// Use explicit column selection to avoid column count mismatch
-	rows, err := s.db.Queryx("SELECT id,name,token,jid,webhook,events,proxy_url,CASE WHEN s3_enabled THEN 'true' ELSE 'false' END AS s3_enabled,media_delivery,COALESCE(history, 0) as history FROM users WHERE connected=1")
+	rows, err := s.db.Queryx("SELECT id,name,token,jid,webhook,events,proxy_url,CASE WHEN s3_enabled THEN 'true' ELSE 'false' END AS s3_enabled,media_delivery,COALESCE(history, 0) as history,hmac_key FROM users WHERE connected=1")
 	if err != nil {
 		log.Error().Err(err).Msg("DB Problem")
 		return
@@ -223,23 +239,30 @@ func (s *server) connectOnStartup() {
 		s3_enabled := ""
 		media_delivery := ""
 		var history int
-		err = rows.Scan(&txtid, &name, &token, &jid, &webhook, &events, &proxy_url, &s3_enabled, &media_delivery, &history)
+		var hmac_key []byte
+		err = rows.Scan(&txtid, &name, &token, &jid, &webhook, &events, &proxy_url, &s3_enabled, &media_delivery, &history, &hmac_key)
 		if err != nil {
 			log.Error().Err(err).Msg("DB Problem")
 			return
 		} else {
+			hmacKeyEncrypted := ""
+			if len(hmac_key) > 0 {
+				hmacKeyEncrypted = base64.StdEncoding.EncodeToString(hmac_key)
+			}
+
 			log.Info().Str("token", token).Msg("Connect to Whatsapp on startup")
 			v := Values{map[string]string{
-				"Id":            txtid,
-				"Name":          name,
-				"Jid":           jid,
-				"Webhook":       webhook,
-				"Token":         token,
-				"Proxy":         proxy_url,
-				"Events":        events,
-				"S3Enabled":     s3_enabled,
-				"MediaDelivery": media_delivery,
-				"History":       fmt.Sprintf("%d", history),
+				"Id":               txtid,
+				"Name":             name,
+				"Jid":              jid,
+				"Webhook":          webhook,
+				"Token":            token,
+				"Proxy":            proxy_url,
+				"Events":           events,
+				"S3Enabled":        s3_enabled,
+				"MediaDelivery":    media_delivery,
+				"History":          fmt.Sprintf("%d", history),
+				"HmacKeyEncrypted": hmacKeyEncrypted,
 			}}
 			userinfocache.Set(token, v, cache.NoExpiration)
 			// Gets and set subscription to webhook events
@@ -1207,6 +1230,147 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 
 			// Only save if there's meaningful content (including delete messages)
 			if textContent != "" || mediaLink != "" || (messageType != "text" && messageType != "reaction") || messageType == "delete" {
+				// Serializar evt para JSON
+				evtJSON, err := json.Marshal(evt)
+				if err != nil {
+					log.Error().Err(err).Msg("Failed to marshal event to JSON")
+					evtJSON = []byte("{}")
+				}
+
+				err = mycli.s.saveMessageToHistory(
+					mycli.userID,
+					evt.Info.Chat.String(),
+					evt.Info.Sender.String(),
+					evt.Info.ID,
+					messageType,
+					textContent,
+					mediaLink,
+					replyToMessageID,
+					string(evtJSON),
+				)
+				if err != nil {
+					log.Error().Err(err).Msg("Failed to save message to history")
+				} else {
+					err = mycli.s.trimMessageHistory(mycli.userID, evt.Info.Chat.String(), historyLimit)
+					if err != nil {
+						log.Error().Err(err).Msg("Failed to trim message history")
+					}
+				}
+			} else {
+				log.Debug().Str("messageType", messageType).Str("messageID", evt.Info.ID).Msg("Skipping empty message from history")
+			}
+		}
+
+		// Save message to history regardless of skipMedia setting
+		// Get user's history setting from cache
+		var historyLimit int
+		userinfo, found := userinfocache.Get(mycli.token)
+		if found {
+			historyStr := userinfo.(Values).Get("History")
+			historyLimit, _ = strconv.Atoi(historyStr)
+		} else {
+			log.Warn().Str("userID", mycli.userID).Msg("User info not found in cache, skipping history")
+			historyLimit = 0
+		}
+
+		if historyLimit > 0 {
+			messageType := "text"
+			textContent := ""
+			mediaLink := ""
+			caption := ""
+			replyToMessageID := ""
+
+			// Check for delete messages first
+			if protocolMsg := evt.Message.GetProtocolMessage(); protocolMsg != nil && protocolMsg.GetType() == 0 {
+				messageType = "delete"
+				if protocolMsg.GetKey() != nil {
+					textContent = protocolMsg.GetKey().GetID() // Store the deleted message ID
+				}
+				log.Info().Str("deletedMessageID", textContent).Str("messageID", evt.Info.ID).Msg("Delete message detected")
+				// Check for reactions
+			} else if reaction := evt.Message.GetReactionMessage(); reaction != nil {
+				messageType = "reaction"
+				replyToMessageID = reaction.GetKey().GetID()
+				textContent = reaction.GetText() // This will be the emoji
+			} else if img := evt.Message.GetImageMessage(); img != nil {
+				messageType = "image"
+				caption = img.GetCaption()
+			} else if video := evt.Message.GetVideoMessage(); video != nil {
+				messageType = "video"
+				caption = video.GetCaption()
+			} else if audio := evt.Message.GetAudioMessage(); audio != nil {
+				messageType = "audio"
+			} else if doc := evt.Message.GetDocumentMessage(); doc != nil {
+				messageType = "document"
+				caption = doc.GetCaption()
+			} else if sticker := evt.Message.GetStickerMessage(); sticker != nil {
+				messageType = "sticker"
+			} else if contact := evt.Message.GetContactMessage(); contact != nil {
+				messageType = "contact"
+				textContent = contact.GetDisplayName()
+			} else if location := evt.Message.GetLocationMessage(); location != nil {
+				messageType = "location"
+				textContent = location.GetName()
+			}
+
+			// Extract text content for non-reaction and non-delete messages
+			if messageType != "reaction" && messageType != "delete" {
+				if conv := evt.Message.GetConversation(); conv != "" {
+					textContent = conv
+				} else if ext := evt.Message.GetExtendedTextMessage(); ext != nil {
+					textContent = ext.GetText()
+					// Check if this is a reply to another message
+					if contextInfo := ext.GetContextInfo(); contextInfo != nil && contextInfo.GetStanzaId() != "" {
+						replyToMessageID = contextInfo.GetStanzaId()
+					}
+				} else {
+					textContent = caption
+				}
+
+				// Set default text content for media messages without captions
+				if textContent == "" {
+					switch messageType {
+					case "image":
+						textContent = ":image:"
+					case "video":
+						textContent = ":video:"
+					case "audio":
+						textContent = ":audio:"
+					case "document":
+						textContent = ":document:"
+					case "sticker":
+						textContent = ":sticker:"
+					case "contact":
+						if textContent == "" {
+							textContent = ":contact:"
+						}
+					case "location":
+						if textContent == "" {
+							textContent = ":location:"
+						}
+					}
+				}
+			}
+
+			// Check for replies in regular conversation messages too
+			if messageType == "text" && replyToMessageID == "" {
+				// For regular text messages, check if there's context info indicating a reply
+				// This might be available in the message context
+				if conv := evt.Message.GetConversation(); conv != "" {
+					// Check if the message has reply context (this depends on WhatsApp message structure)
+					// For now, we'll rely on ExtendedTextMessage for reply detection
+				}
+			}
+
+			// Try to get media link from S3 data if available
+			if s3Data, ok := postmap["s3"].(map[string]interface{}); ok {
+				if url, ok := s3Data["url"].(string); ok {
+					mediaLink = url
+				}
+			}
+
+			// Only save if there's meaningful content (including delete messages)
+			if textContent != "" || mediaLink != "" || (messageType != "text" && messageType != "reaction") || messageType == "delete" {
 				err := mycli.s.saveMessageToHistory(mycli.userID, evt.Info.Chat.String(), evt.Info.Sender.String(), evt.Info.ID, messageType, textContent, mediaLink, replyToMessageID)
 				if err != nil {
 					log.Error().Err(err).Msg("Failed to save message to history")
@@ -1310,6 +1474,98 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 		postmap["type"] = "ConnectFailure"
 		dowebhook = 1
 		log.Error().Str("reason", fmt.Sprintf("%+v", evt)).Msg("Failed to connect to Whatsapp")
+	case *events.UndecryptableMessage:
+		postmap["type"] = "UndecryptableMessage"
+		dowebhook = 1
+		log.Warn().Str("info", evt.Info.SourceString()).Msg("Undecryptable message received")
+	case *events.MediaRetry:
+		postmap["type"] = "MediaRetry"
+		dowebhook = 1
+		log.Info().Str("messageID", evt.MessageID).Msg("Media retry event")
+	case *events.GroupInfo:
+		postmap["type"] = "GroupInfo"
+		dowebhook = 1
+		log.Info().Str("jid", evt.JID.String()).Msg("Group info updated")
+	case *events.JoinedGroup:
+		postmap["type"] = "JoinedGroup"
+		dowebhook = 1
+		log.Info().Str("jid", evt.JID.String()).Msg("Joined group")
+	case *events.Picture:
+		postmap["type"] = "Picture"
+		dowebhook = 1
+		log.Info().Str("jid", evt.JID.String()).Msg("Picture updated")
+	case *events.BlocklistChange:
+		postmap["type"] = "BlocklistChange"
+		dowebhook = 1
+		log.Info().Str("jid", evt.JID.String()).Msg("Blocklist changed")
+	case *events.Blocklist:
+		postmap["type"] = "Blocklist"
+		dowebhook = 1
+		log.Info().Msg("Blocklist received")
+	case *events.KeepAliveRestored:
+		postmap["type"] = "KeepAliveRestored"
+		dowebhook = 1
+		log.Info().Msg("Keep alive restored")
+	case *events.KeepAliveTimeout:
+		postmap["type"] = "KeepAliveTimeout"
+		dowebhook = 1
+		log.Warn().Msg("Keep alive timeout")
+	case *events.ClientOutdated:
+		postmap["type"] = "ClientOutdated"
+		dowebhook = 1
+		log.Warn().Msg("Client outdated")
+	case *events.TemporaryBan:
+		postmap["type"] = "TemporaryBan"
+		dowebhook = 1
+		log.Info().Msg("Temporary ban")
+	case *events.StreamError:
+		postmap["type"] = "StreamError"
+		dowebhook = 1
+		log.Error().Str("code", evt.Code).Msg("Stream error")
+	case *events.PairError:
+		postmap["type"] = "PairError"
+		dowebhook = 1
+		log.Error().Msg("Pair error")
+	case *events.PrivacySettings:
+		postmap["type"] = "PrivacySettings"
+		dowebhook = 1
+		log.Info().Msg("Privacy settings updated")
+	case *events.UserAbout:
+		postmap["type"] = "UserAbout"
+		dowebhook = 1
+		log.Info().Str("jid", evt.JID.String()).Msg("User about updated")
+	case *events.OfflineSyncCompleted:
+		postmap["type"] = "OfflineSyncCompleted"
+		dowebhook = 1
+		log.Info().Msg("Offline sync completed")
+	case *events.OfflineSyncPreview:
+		postmap["type"] = "OfflineSyncPreview"
+		dowebhook = 1
+		log.Info().Msg("Offline sync preview")
+	case *events.IdentityChange:
+		postmap["type"] = "IdentityChange"
+		dowebhook = 1
+		log.Info().Str("jid", evt.JID.String()).Msg("Identity changed")
+	case *events.NewsletterJoin:
+		postmap["type"] = "NewsletterJoin"
+		dowebhook = 1
+		log.Info().Str("jid", evt.ID.String()).Msg("Newsletter joined")
+	case *events.NewsletterLeave:
+		postmap["type"] = "NewsletterLeave"
+		dowebhook = 1
+		log.Info().Str("jid", evt.ID.String()).Msg("Newsletter left")
+	case *events.NewsletterMuteChange:
+		postmap["type"] = "NewsletterMuteChange"
+		dowebhook = 1
+		log.Info().Str("jid", evt.ID.String()).Msg("Newsletter mute changed")
+	case *events.NewsletterLiveUpdate:
+		postmap["type"] = "NewsletterLiveUpdate"
+		dowebhook = 1
+		log.Info().Msg("Newsletter live update")
+	case *events.FBMessage:
+		postmap["type"] = "FBMessage"
+		dowebhook = 1
+		log.Info().Str("info", evt.Info.SourceString()).Msg("Facebook message received")
 	default:
 		log.Warn().Str("event", fmt.Sprintf("%+v", evt)).Msg("Unhandled event")
 	}
